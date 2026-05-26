@@ -1,6 +1,6 @@
 /*
  * Quiplash-style Game Server
- * Compile: gcc -o server server.c
+ * Compile: gcc -o server server.c -lpthread
  * Run:     ./server [port]    (default port 5555)
  *
  * Players connect, get prompts, submit funny answers,
@@ -18,8 +18,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <sys/select.h>
-#include <fcntl.h>
+#include <stdint.h>
+#include <pthread.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 
@@ -77,6 +77,8 @@ typedef struct {
     int  answered2;
     /* voting: which answers each player voted on, to prevent double-vote */
     int  voted[MAX_PLAYERS * 2];
+    pthread_t thread;
+    int  has_thread;
 } Player;
 
 /* A "matchup" in a round: a prompt with two players assigned to answer it */
@@ -135,6 +137,14 @@ static int    nextPromptId = 1;
 static Matchup matchups[MAX_PLAYERS];   /* at most nplayers matchups per round */
 static int    nmatchups = 0;
 
+/* ---------- Threading ---------- */
+static pthread_mutex_t game_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int    server_running = 1;
+static int             listenfd = -1;
+static time_t          phase_started = 0;
+static int             phase_timeout = 0;
+static int             force_advance = 0;
+
 /* ---------- Helpers ---------- */
 
 static void print_local_ips(int port) {
@@ -159,10 +169,7 @@ static void print_local_ips(int port) {
     printf("=======================\n\n");
 }
 
-static void set_nonblock(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
+/* set_nonblock removed: using blocking sockets with pthreads */
 
 /* Send a full line to a player. Adds newline. Best-effort. */
 static void send_line(Player *p, const char *fmt, ...) {
@@ -178,7 +185,7 @@ static void send_line(Player *p, const char *fmt, ...) {
     buf[n + 1] = '\0';
     ssize_t total = 0, len = n + 1;
     while (total < len) {
-        ssize_t w = send(p->fd, buf + total, len - total, MSG_NOSIGNAL);
+        ssize_t w = send(p->fd, buf + total, len - total, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (w < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 /* drop write rather than block */
@@ -213,16 +220,30 @@ static int active_player_count(void) {
 }
 
 static void remove_dead_players(void) {
-    int w = 0;
+    /* Don't compact the array; player threads hold indices.
+     * Just close fds and leave slots marked DEAD for reuse. */
     for (int i = 0; i < nplayers; i++) {
-        if (players[i].state == PSTATE_DEAD) {
-            if (players[i].fd >= 0) close(players[i].fd);
-            continue;
+        if (players[i].state == PSTATE_DEAD && players[i].fd >= 0) {
+            close(players[i].fd);
+            players[i].fd = -1;
         }
-        if (w != i) players[w] = players[i];
-        w++;
     }
-    nplayers = w;
+}
+
+/* Find a free slot in the players array (reuse DEAD slots). */
+static int find_free_slot(void) {
+    for (int i = 0; i < nplayers; i++) {
+        if (players[i].state == PSTATE_DEAD && players[i].fd < 0) {
+            /* Join the old thread for this slot before reuse */
+            if (players[i].has_thread) {
+                pthread_join(players[i].thread, NULL);
+                players[i].has_thread = 0;
+            }
+            return i;
+        }
+    }
+    if (nplayers < MAX_PLAYERS) return nplayers++;
+    return -1;
 }
 
 /* Trim leading/trailing whitespace in place */
@@ -596,151 +617,128 @@ static void handle_line(int pi, char *line) {
     send_line(p, "INFO|Unknown command.");
 }
 
-/* Pull whatever is on the socket, split on newlines, dispatch */
-static void read_from_player(int pi) {
-    Player *p = &players[pi];
-    char tmp[BUF_SIZE];
-    ssize_t n = recv(p->fd, tmp, sizeof(tmp), 0);
-    if (n <= 0) {
-        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+/* ---------- Player thread ---------- */
+/* Each connected player gets its own thread that blocks on recv(). */
+static void *player_thread(void *arg) {
+    int pi = (int)(intptr_t)arg;
+
+    while (server_running) {
+        char tmp[BUF_SIZE];
+        ssize_t n = recv(players[pi].fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            pthread_mutex_lock(&game_mutex);
             printf("[-] %s disconnected\n",
-                   p->name[0] ? p->name : "(unnamed)");
-            p->state = PSTATE_DEAD;
+                   players[pi].name[0] ? players[pi].name : "(unnamed)");
+            players[pi].state = PSTATE_DEAD;
+            if (players[pi].fd >= 0) {
+                close(players[pi].fd);
+                players[pi].fd = -1;
+            }
+            pthread_mutex_unlock(&game_mutex);
+            return NULL;
         }
-        return;
-    }
-    for (ssize_t i = 0; i < n; i++) {
-        char c = tmp[i];
-        if (c == '\r') continue;
-        if (c == '\n') {
-            p->inbuf[p->inlen] = '\0';
-            handle_line(pi, p->inbuf);
-            p->inlen = 0;
-        } else {
-            if (p->inlen < BUF_SIZE - 1) {
-                p->inbuf[p->inlen++] = c;
+        /* Parse received bytes into newline-delimited messages */
+        for (ssize_t i = 0; i < n; i++) {
+            char c = tmp[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                players[pi].inbuf[players[pi].inlen] = '\0';
+                pthread_mutex_lock(&game_mutex);
+                handle_line(pi, players[pi].inbuf);
+                /* Check if handle_line marked player dead (e.g., QUIT) */
+                if (players[pi].state == PSTATE_DEAD) {
+                    if (players[pi].fd >= 0) {
+                        close(players[pi].fd);
+                        players[pi].fd = -1;
+                    }
+                    pthread_mutex_unlock(&game_mutex);
+                    return NULL;
+                }
+                pthread_mutex_unlock(&game_mutex);
+                players[pi].inlen = 0;
             } else {
-                p->inlen = 0; /* overflow: drop */
+                if (players[pi].inlen < BUF_SIZE - 1) {
+                    players[pi].inbuf[players[pi].inlen++] = c;
+                } else {
+                    players[pi].inlen = 0; /* overflow: drop */
+                }
             }
         }
     }
+    return NULL;
 }
 
-/* ---------- Main ---------- */
+/* ---------- Stdin thread ---------- */
+/* Reads host console commands (start game, quit, force advance). */
+static void *stdin_thread(void *arg) {
+    (void)arg;
+    char line[64];
 
-int main(int argc, char **argv) {
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    int port = DEFAULT_PORT;
-    if (argc >= 2) port = atoi(argv[1]);
-    srand((unsigned)time(NULL));
+    while (server_running) {
+        /* Cancellation is enabled here; read() is a cancellation point */
+        ssize_t cn = read(STDIN_FILENO, line, sizeof(line) - 1);
+        if (cn <= 0) {
+            if (cn < 0 && errno == EINTR) continue;
+            break;
+        }
+        line[cn] = '\0';
+        trim(line);
+        if (line[0] == '\0') continue;
 
-    int listenfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listenfd < 0) { perror("socket"); return 1; }
-    int yes = 1;
-    setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        /* Disable cancellation while holding the mutex */
+        int oldstate;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldstate);
+        pthread_mutex_lock(&game_mutex);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-    if (bind(listenfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("bind"); return 1;
+        if (line[0] == 'q' || line[0] == 'Q') {
+            broadcast("INFO|Host ended the server. Goodbye!");
+            server_running = 0;
+            /* Unblock accept() and all player recv() calls */
+            shutdown(listenfd, SHUT_RDWR);
+            for (int i = 0; i < nplayers; i++) {
+                if (players[i].fd >= 0)
+                    shutdown(players[i].fd, SHUT_RDWR);
+            }
+            pthread_mutex_unlock(&game_mutex);
+            pthread_setcancelstate(oldstate, NULL);
+            return NULL;
+        }
+        if (phase == PHASE_LOBBY) {
+            if (active_player_count() < MIN_PLAYERS) {
+                printf("Need at least %d players to start (have %d).\n",
+                       MIN_PLAYERS, active_player_count());
+            } else {
+                printf("Starting game with %d players!\n", active_player_count());
+                phase = PHASE_ANSWERING;
+                current_round = 1;
+                build_matchups();
+                send_prompts_to_players();
+                phase_started = time(NULL);
+                phase_timeout = 75; /* 75s to write answers */
+            }
+        } else if (line[0] == 'n' || line[0] == 'N') {
+            force_advance = 1;
+            printf("[host] forcing phase advance\n");
+        }
+
+        pthread_mutex_unlock(&game_mutex);
+        pthread_setcancelstate(oldstate, NULL);
     }
-    if (listen(listenfd, 8) < 0) { perror("listen"); return 1; }
-    set_nonblock(listenfd);
+    return NULL;
+}
 
-    print_local_ips(port);
-    printf("Press ENTER on this console to start the game once at least %d players have joined.\n",
-           MIN_PLAYERS);
-    printf("(You can also type 'q' + ENTER to quit, or 'n' + ENTER to skip to next round phase.)\n\n");
+/* ---------- Phase progression thread ---------- */
+/* Checks game-phase timers every second and advances the game state. */
+static void *phase_thread_func(void *arg) {
+    (void)arg;
 
-    set_nonblock(STDIN_FILENO);
+    while (server_running) {
+        sleep(1);
+        if (!server_running) break;
 
-    time_t phase_started = 0;
-    int phase_timeout = 0;
-    int force_advance = 0;
+        pthread_mutex_lock(&game_mutex);
 
-    while (1) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(listenfd, &rfds);
-        FD_SET(STDIN_FILENO, &rfds);
-        int maxfd = listenfd > STDIN_FILENO ? listenfd : STDIN_FILENO;
-        for (int i = 0; i < nplayers; i++) {
-            if (players[i].state != PSTATE_DEAD && players[i].fd >= 0) {
-                FD_SET(players[i].fd, &rfds);
-                if (players[i].fd > maxfd) maxfd = players[i].fd;
-            }
-        }
-        struct timeval tv = {1, 0};
-        int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            perror("select"); break;
-        }
-
-        /* Accept new connections */
-        if (FD_ISSET(listenfd, &rfds)) {
-            struct sockaddr_in cli;
-            socklen_t cl = sizeof(cli);
-            int cfd = accept(listenfd, (struct sockaddr*)&cli, &cl);
-            if (cfd >= 0) {
-                if (nplayers >= MAX_PLAYERS) {
-                    const char *msg = "INFO|Game full, sorry!\n";
-                    send(cfd, msg, strlen(msg), MSG_NOSIGNAL);
-                    close(cfd);
-                } else {
-                    set_nonblock(cfd);
-                    Player *p = &players[nplayers++];
-                    memset(p, 0, sizeof(*p));
-                    p->fd = cfd;
-                    p->state = PSTATE_CONNECTING;
-                    send_line(p, "WELCOME|Send NAME|yourname to join.");
-                }
-            }
-        }
-
-        /* Stdin (host commands) */
-        if (FD_ISSET(STDIN_FILENO, &rfds)) {
-            char cmd[64];
-            ssize_t cn = read(STDIN_FILENO, cmd, sizeof(cmd) - 1);
-            if (cn > 0) {
-                cmd[cn] = '\0';
-                trim(cmd);
-                if (cmd[0] == 'q' || cmd[0] == 'Q') {
-                    broadcast("INFO|Host ended the server. Goodbye!");
-                    break;
-                }
-                if (phase == PHASE_LOBBY) {
-                    if (active_player_count() < MIN_PLAYERS) {
-                        printf("Need at least %d players to start (have %d).\n",
-                               MIN_PLAYERS, active_player_count());
-                    } else {
-                        printf("Starting game with %d players!\n", active_player_count());
-                        phase = PHASE_ANSWERING;
-                        current_round = 1;
-                        build_matchups();
-                        send_prompts_to_players();
-                        phase_started = time(NULL);
-                        phase_timeout = 75; /* 75s to write answers */
-                    }
-                } else if (cmd[0] == 'n' || cmd[0] == 'N') {
-                    /* force advance current phase */
-                    force_advance = 1;
-                    printf("[host] forcing phase advance\n");
-                }
-            }
-        }
-
-        /* Read from players */
-        for (int i = 0; i < nplayers; i++) {
-            if (players[i].state == PSTATE_DEAD) continue;
-            if (players[i].fd < 0) continue;
-            if (FD_ISSET(players[i].fd, &rfds)) read_from_player(i);
-        }
-
-        /* Phase progression */
         time_t now = time(NULL);
         int time_up = force_advance ||
                       (phase_timeout > 0 && phase_started > 0 &&
@@ -793,15 +791,116 @@ int main(int argc, char **argv) {
         } else if (phase == PHASE_GAMEOVER) {
             if (time_up) {
                 broadcast("INFO|Thanks for playing! Server shutting down.");
-                break;
+                server_running = 0;
+                shutdown(listenfd, SHUT_RDWR);
+                for (int i = 0; i < nplayers; i++) {
+                    if (players[i].fd >= 0)
+                        shutdown(players[i].fd, SHUT_RDWR);
+                }
+                pthread_mutex_unlock(&game_mutex);
+                return NULL;
             }
         }
 
         remove_dead_players();
+        pthread_mutex_unlock(&game_mutex);
+    }
+    return NULL;
+}
+
+/* ---------- Main ---------- */
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    int port = DEFAULT_PORT;
+    if (argc >= 2) port = atoi(argv[1]);
+    srand((unsigned)time(NULL));
+
+    listenfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenfd < 0) { perror("socket"); return 1; }
+    int yes = 1;
+    setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (bind(listenfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind"); return 1;
+    }
+    if (listen(listenfd, 8) < 0) { perror("listen"); return 1; }
+
+    print_local_ips(port);
+    printf("Press ENTER on this console to start the game once at least %d players have joined.\n",
+           MIN_PLAYERS);
+    printf("(You can also type 'q' + ENTER to quit, or 'n' + ENTER to skip to next round phase.)\n\n");
+
+    /* Spawn the stdin (host commands) thread */
+    pthread_t stdin_tid;
+    pthread_create(&stdin_tid, NULL, stdin_thread, NULL);
+
+    /* Spawn the phase-progression timer thread */
+    pthread_t phase_tid;
+    pthread_create(&phase_tid, NULL, phase_thread_func, NULL);
+
+    /* Main loop: accept new connections and spawn a thread per player */
+    while (server_running) {
+        struct sockaddr_in cli;
+        socklen_t cl = sizeof(cli);
+        int cfd = accept(listenfd, (struct sockaddr*)&cli, &cl);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            if (!server_running) break; /* shutdown triggered */
+            perror("accept");
+            break;
+        }
+
+        pthread_mutex_lock(&game_mutex);
+        int slot = find_free_slot();
+        if (slot < 0) {
+            const char *msg = "INFO|Game full, sorry!\n";
+            send(cfd, msg, strlen(msg), MSG_NOSIGNAL);
+            close(cfd);
+        } else {
+            Player *p = &players[slot];
+            memset(p, 0, sizeof(*p));
+            p->fd = cfd;
+            p->state = PSTATE_CONNECTING;
+            p->has_thread = 1;
+            send_line(p, "WELCOME|Send NAME|yourname to join.");
+            pthread_create(&p->thread, NULL, player_thread,
+                           (void *)(intptr_t)slot);
+        }
+        pthread_mutex_unlock(&game_mutex);
     }
 
-    for (int i = 0; i < nplayers; i++)
-        if (players[i].fd >= 0) close(players[i].fd);
+    /* --- Shutdown --- */
+    server_running = 0;
+
+    /* Cancel stdin thread (may be blocking on read) */
+    pthread_cancel(stdin_tid);
+    pthread_join(stdin_tid, NULL);
+
+    /* Phase thread will exit within ~1s via server_running check */
+    pthread_join(phase_tid, NULL);
+
+    /* Shutdown all remaining player sockets to unblock recv() */
+    pthread_mutex_lock(&game_mutex);
+    for (int i = 0; i < nplayers; i++) {
+        if (players[i].fd >= 0)
+            shutdown(players[i].fd, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&game_mutex);
+
+    /* Join all player threads */
+    for (int i = 0; i < nplayers; i++) {
+        if (players[i].has_thread)
+            pthread_join(players[i].thread, NULL);
+        if (players[i].fd >= 0)
+            close(players[i].fd);
+    }
+
     close(listenfd);
     printf("Server stopped.\n");
     return 0;
