@@ -1,5 +1,5 @@
 // quiplash game client side
-// compile code in linux command line: gcc -o client client.c
+// compile code in linux command line: gcc -o client client.c -lpthread
 // run command in linux command line: ./client <server-ip> [port]
 
 #include <arpa/inet.h>
@@ -268,6 +268,7 @@ static void process_server_msg(char *line)
 
 static void *server_thread_func(void *arg)
 {
+    (void)arg;
     char buf[BUF_SIZE];
     int blen = 0;
     char tmp[BUF_SIZE];
@@ -396,6 +397,7 @@ static void process_input(char *line)
 
 static void *stdin_thread_func(void *arg)
 {
+    (void)arg;
     char buf[BUF_SIZE];
     int blen = 0;
     char tmp[BUF_SIZE];

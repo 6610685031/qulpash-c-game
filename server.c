@@ -684,12 +684,31 @@ static void *stdin_thread(void *arg) {
         }
         line[cn] = '\0';
         trim(line);
-        if (line[0] == '\0') continue;
 
         /* Disable cancellation while holding the mutex */
         int oldstate;
         pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldstate);
         pthread_mutex_lock(&game_mutex);
+
+        if (line[0] == '\0') {
+            if (phase == PHASE_LOBBY) {
+                if (active_player_count() < MIN_PLAYERS) {
+                    printf("Need at least %d players to start (have %d).\n",
+                           MIN_PLAYERS, active_player_count());
+                } else {
+                    printf("Starting game with %d players!\n", active_player_count());
+                    phase = PHASE_ANSWERING;
+                    current_round = 1;
+                    build_matchups();
+                    send_prompts_to_players();
+                    phase_started = time(NULL);
+                    phase_timeout = 75; /* 75s to write answers */
+                }
+            }
+            pthread_mutex_unlock(&game_mutex);
+            pthread_setcancelstate(oldstate, NULL);
+            continue;
+        }
 
         if (line[0] == 'q' || line[0] == 'Q') {
             broadcast("INFO|Host ended the server. Goodbye!");
