@@ -1,383 +1,487 @@
-/*
- * Quiplash-style Game Client
- * Compile: gcc -o client client.c
- * Run:     ./client <server-ip> [port]    (default port 5555)
- *
- * Type your name when prompted, then write/vote when the server asks.
- */
+// quiplash game client side
+// compile code in linux command line: gcc -o client client.c
+// run command in linux command line: ./client <server-ip> [port]
 
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdarg.h>
 #include <string.h>
-#include <unistd.h>
-#include <errno.h>
-#include <sys/types.h>
 #include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <sys/select.h>
-#include <fcntl.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #define DEFAULT_PORT 5555
-#define BUF_SIZE     1024
-#define MAX_NAME     32
+#define BUF_SIZE 1024
+#define MAX_NAME 32
 
-/* ANSI colors for a little flair. Disabled automatically if not a TTY. */
-static int useColor = 0;
-#define C_RESET  (useColor ? "\033[0m"   : "")
-#define C_BOLD   (useColor ? "\033[1m"   : "")
-#define C_DIM    (useColor ? "\033[2m"   : "")
-#define C_RED    (useColor ? "\033[31m"  : "")
-#define C_GREEN  (useColor ? "\033[32m"  : "")
-#define C_YELLOW (useColor ? "\033[33m"  : "")
-#define C_BLUE   (useColor ? "\033[34m"  : "")
-#define C_MAG    (useColor ? "\033[35m"  : "")
-#define C_CYAN   (useColor ? "\033[36m"  : "")
+static int use_color = 0;
 
-static int sockfd = -1;
-static int currentPromptId = -1;       /* prompt awaiting an answer */
-static int currentVotePromptId = -1;   /* prompt awaiting a vote */
-static int answerCount = 0;            /* how many of the 2 answers submitted */
-static char myName[MAX_NAME] = "";
-static int  named = 0;
+#define C_RESET (use_color ? "\033[0m" : "")
+#define C_BOLD (use_color ? "\033[1m" : "")
+#define C_DIM (use_color ? "\033[2m" : "")
+#define C_RED (use_color ? "\033[31m" : "")
+#define C_GREEN (use_color ? "\033[32m" : "")
+#define C_YELLOW (use_color ? "\033[33m" : "")
+#define C_BLUE (use_color ? "\033[34m" : "")
+#define C_MAG (use_color ? "\033[35m" : "")
+#define C_CYAN (use_color ? "\033[36m" : "")
 
-/* Queue of prompts received while another is being answered.
- * Each player gets 2 prompts per round, so a small queue is enough. */
-#define PROMPT_QUEUE_SIZE 4
-static int  pqIds[PROMPT_QUEUE_SIZE];
-static char pqTexts[PROMPT_QUEUE_SIZE][BUF_SIZE];
-static int  pqCount = 0;
+static int sock_fd = -1;
+static pthread_mutex_t game_lock = PTHREAD_MUTEX_INITIALIZER;
+static int current_prompt = -1;
+static int current_vote = -1;
+static int ans_count = 0;
+static char my_name[MAX_NAME] = {0};
+static int has_name = 0;
 
-static void pq_push(int id, const char *text) {
-    if (pqCount >= PROMPT_QUEUE_SIZE) return;
-    pqIds[pqCount] = id;
-    strncpy(pqTexts[pqCount], text, BUF_SIZE - 1);
-    pqTexts[pqCount][BUF_SIZE - 1] = '\0';
-    pqCount++;
+static int pq_ids[4];
+static char pq_texts[4][BUF_SIZE];
+static int pq_len = 0;
+
+// save sentence from server in queue while waiting for user to answer
+
+static void push_prompt(int id, const char *txt)
+{
+    if (pq_len >= 4)
+        return;
+    pq_ids[pq_len] = id;
+    strncpy(pq_texts[pq_len], txt, BUF_SIZE - 1);
+    pq_texts[pq_len][BUF_SIZE - 1] = 0;
+    pq_len++;
 }
-static int pq_pop(int *outId, char *outText, int outLen) {
-    if (pqCount == 0) return 0;
-    *outId = pqIds[0];
-    strncpy(outText, pqTexts[0], outLen - 1);
-    outText[outLen - 1] = '\0';
-    for (int i = 1; i < pqCount; i++) {
-        pqIds[i - 1] = pqIds[i];
-        memcpy(pqTexts[i - 1], pqTexts[i], BUF_SIZE);
+
+// load next sentence when finished answering question
+
+static int pop_prompt(int *id, char *txt, int max_len)
+{
+    if (!pq_len)
+        return 0;
+    *id = pq_ids[0];
+    strncpy(txt, pq_texts[0], max_len - 1);
+    txt[max_len - 1] = 0;
+    for (int i = 1; i < pq_len; i++)
+    {
+        pq_ids[i - 1] = pq_ids[i];
+        memcpy(pq_texts[i - 1], pq_texts[i], BUF_SIZE);
     }
-    pqCount--;
+    pq_len--;
     return 1;
 }
 
-static void send_raw(const char *s) {
-    if (sockfd < 0) return;
-    size_t len = strlen(s);
-    ssize_t total = 0;
-    while (total < (ssize_t)len) {
-        ssize_t w = send(sockfd, s + total, len - total, 0);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return;
+// send string over socket
+
+static void send_data(const char *s)
+{
+    if (sock_fd < 0)
+        return;
+    int len = strlen(s);
+    int total = 0;
+    while (total < len)
+    {
+        int w = send(sock_fd, s + total, len - total, 0);
+        if (w < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            break;
         }
         total += w;
     }
 }
 
-static void send_linef(const char *fmt, ...) {
+// send formatted text to server with newline using send_data function
+
+static void send_fmt(const char *fmt, ...)
+{
     char buf[BUF_SIZE];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    int n = vsnprintf(buf, BUF_SIZE - 1, fmt, ap);
     va_end(ap);
-    if (n < 0) return;
-    if (n > (int)sizeof(buf) - 2) n = sizeof(buf) - 2;
+    if (n < 0)
+        return;
+    if (n > BUF_SIZE - 2)
+        n = BUF_SIZE - 2;
     buf[n] = '\n';
     buf[n + 1] = '\0';
-    send_raw(buf);
+    send_data(buf);
 }
 
-static void trim(char *s) {
+// remove white space and newline from string
+
+static void trim_str(char *s)
+{
+    char *p = s;
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    memmove(s, p, strlen(p) + 1);
     int n = strlen(s);
-    while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r' || s[n-1] == '\n'))
+    while (n > 0 && isspace((unsigned char)s[n - 1]))
         s[--n] = '\0';
-    int i = 0;
-    while (s[i] == ' ' || s[i] == '\t') i++;
-    if (i) memmove(s, s + i, strlen(s + i) + 1);
 }
 
-static void show_prompt_indicator(void) {
-    /* Re-print whatever input-line cue is appropriate */
-    if (!named) {
+// tell user instruction on what to do next
+
+static void print_prompt_indicator(void)
+{
+    if (!has_name)
+    {
         printf("%sEnter your name>%s ", C_BOLD, C_RESET);
-    } else if (currentPromptId >= 0) {
+    }
+    else if (current_prompt >= 0)
+    {
         printf("%sYour answer>%s ", C_GREEN, C_RESET);
-    } else if (currentVotePromptId >= 0) {
+    }
+    else if (current_vote >= 0)
+    {
         printf("%sVote (A or B)>%s ", C_YELLOW, C_RESET);
-    } else {
+    }
+    else
+    {
         printf("%s>%s ", C_DIM, C_RESET);
     }
     fflush(stdout);
 }
 
-/* ---------- Handlers for server messages ---------- */
+// main logic to process what server is sending
 
-static void handle_server_line(char *line) {
-    /* Clear the current input-prompt line so output looks clean.
-     * Carriage return + ANSI erase-to-end-of-line. */
+static void process_server_msg(char *line)
+{
     printf("\r\033[K");
 
-    if (strncmp(line, "WELCOME|", 8) == 0) {
+    if (strncmp(line, "WELCOME|", 8) == 0)
+    {
         printf("%s%s%s\n", C_CYAN, line + 8, C_RESET);
-        if (named) {
-            /* reconnect? re-send name */
-            send_linef("NAME|%s", myName);
-        }
-    } else if (strncmp(line, "NAME_OK", 7) == 0) {
-        named = 1;
-        printf("%s✓ Name accepted: %s%s\n", C_GREEN, myName, C_RESET);
-    } else if (strncmp(line, "NAME_BAD|", 9) == 0) {
-        printf("%s✗ Name rejected: %s%s\n", C_RED, line + 9, C_RESET);
-        named = 0;
-        myName[0] = '\0';
-    } else if (strncmp(line, "LOBBY|", 6) == 0) {
+        if (has_name)
+            send_fmt("NAME|%s", my_name);
+    }
+    else if (strncmp(line, "NAME_OK", 7) == 0)
+    {
+        has_name = 1;
+        printf("%sName accepted: %s%s\n", C_GREEN, my_name, C_RESET);
+    }
+    else if (strncmp(line, "NAME_BAD|", 9) == 0)
+    {
+        printf("%sName rejected: %s%s\n", C_RED, line + 9, C_RESET);
+        has_name = 0;
+        my_name[0] = '\0';
+    }
+    else if (strncmp(line, "LOBBY|", 6) == 0)
+    {
         printf("%s[lobby] %s%s\n", C_DIM, line + 6, C_RESET);
-    } else if (strncmp(line, "INFO|", 5) == 0) {
+    }
+    else if (strncmp(line, "INFO|", 5) == 0)
+    {
         printf("%s%s%s\n", C_BLUE, line + 5, C_RESET);
-    } else if (strncmp(line, "WAIT|", 5) == 0) {
-        printf("%s⏳ %s%s\n", C_DIM, line + 5, C_RESET);
-    } else if (strncmp(line, "PROMPT|", 7) == 0) {
-        char *rest = line + 7;
-        char *pipe = strchr(rest, '|');
-        if (!pipe) return;
-        *pipe = '\0';
-        int pid = atoi(rest);
-        char *text = pipe + 1;
-        if (currentPromptId == -1) {
-            currentPromptId = pid;
-            answerCount = 0;
+    }
+    else if (strncmp(line, "WAIT|", 5) == 0)
+    {
+        printf("%s%s%s\n", C_DIM, line + 5, C_RESET);
+    }
+    else if (strncmp(line, "PROMPT|", 7) == 0)
+    {
+        char *str = line + 7;
+        char *p = strchr(str, '|');
+        if (!p)
+            return;
+        *p++ = '\0';
+        int pid = atoi(str);
+
+        if (current_prompt == -1)
+        {
+            current_prompt = pid;
+            ans_count = 0;
             printf("\n%s━━━ PROMPT ━━━%s\n", C_MAG, C_RESET);
-            printf("%s%s%s\n", C_BOLD, text, C_RESET);
-            printf("%s(type your funniest answer and press enter)%s\n",
-                   C_DIM, C_RESET);
-        } else if (currentPromptId == pid) {
-            /* duplicate — ignore */
-        } else {
-            pq_push(pid, text);
+            printf("%s%s%s\n", C_BOLD, p, C_RESET);
+            printf("%s(type your funniest answer and press enter)%s\n", C_DIM,
+                   C_RESET);
+        }
+        else if (current_prompt != pid)
+        {
+            push_prompt(pid, p);
             printf("%s(another prompt queued — you'll see it after this one)%s\n",
                    C_DIM, C_RESET);
         }
-    } else if (strncmp(line, "VOTE|", 5) == 0) {
-        /* VOTE|<promptId>|<prompt>|<answerA>|<answerB> */
-        char *p1 = line + 5;
-        char *p2 = strchr(p1, '|'); if (!p2) return; *p2 = '\0';
-        char *p3 = strchr(p2 + 1, '|'); if (!p3) return; *p3 = '\0';
-        char *p4 = strchr(p3 + 1, '|'); if (!p4) return; *p4 = '\0';
-        int pid = atoi(p1);
-        char *prompt = p2 + 1;
-        char *ansA = p3 + 1;
-        char *ansB = p4 + 1;
-        currentVotePromptId = pid;
+    }
+    else if (strncmp(line, "VOTE|", 5) == 0)
+    {
+        char *pid_s = line + 5;
+        char *p = strchr(pid_s, '|');
+        if (!p)
+            return;
+        *p++ = '\0';
+        char *a = strchr(p, '|');
+        if (!a)
+            return;
+        *a++ = '\0';
+        char *b = strchr(a, '|');
+        if (!b)
+            return;
+        *b++ = '\0';
+
+        current_vote = atoi(pid_s);
         printf("\n%s━━━ VOTE ━━━%s\n", C_YELLOW, C_RESET);
-        printf("%sPrompt:%s %s\n", C_BOLD, C_RESET, prompt);
-        printf("  %sA)%s %s\n", C_BOLD, C_RESET, ansA);
-        printf("  %sB)%s %s\n", C_BOLD, C_RESET, ansB);
+        printf("%sPrompt:%s %s\n", C_BOLD, C_RESET, p);
+        printf("  %sA)%s %s\n", C_BOLD, C_RESET, a);
+        printf("  %sB)%s %s\n", C_BOLD, C_RESET, b);
         printf("%s(type A or B and press enter)%s\n", C_DIM, C_RESET);
-    } else if (strncmp(line, "RESULT|", 7) == 0) {
+    }
+    else if (strncmp(line, "RESULT|", 7) == 0)
+    {
         printf("%s%s%s\n", C_CYAN, line + 7, C_RESET);
-        currentVotePromptId = -1;
-    } else if (strncmp(line, "SCORES|", 7) == 0) {
+        current_vote = -1;
+    }
+    else if (strncmp(line, "SCORES|", 7) == 0)
+    {
         printf("\n%s━━━ SCOREBOARD ━━━%s\n", C_MAG, C_RESET);
-        char *list = line + 7;
-        char *tok = strtok(list, ",");
-        while (tok) {
-            char *colon = strrchr(tok, ':');
-            if (colon) {
-                *colon = '\0';
-                printf("  %s%-20s%s %s%s pts%s\n",
-                       C_BOLD, tok, C_RESET,
-                       C_GREEN, colon + 1, C_RESET);
+        char *t = strtok(line + 7, ",");
+        while (t)
+        {
+            char *c = strrchr(t, ':');
+            if (c)
+            {
+                *c = '\0';
+                printf("  %s%-20s%s %s%s pts%s\n", C_BOLD, t, C_RESET, C_GREEN, c + 1,
+                       C_RESET);
             }
-            tok = strtok(NULL, ",");
+            t = strtok(NULL, ",");
         }
         printf("\n");
-    } else if (strncmp(line, "GAMEOVER|", 9) == 0) {
-        printf("\n%s🏆 GAME OVER: %s%s\n\n", C_YELLOW, line + 9, C_RESET);
-    } else if (strncmp(line, "PING", 4) == 0) {
-        /* server keepalive; ignore */
-    } else {
+    }
+    else if (strncmp(line, "GAMEOVER|", 9) == 0)
+    {
+        printf("\n%sGAME OVER: %s%s\n\n", C_YELLOW, line + 9, C_RESET);
+    }
+    else if (strncmp(line, "PING", 4) != 0)
+    {
         printf("%s%s%s\n", C_DIM, line, C_RESET);
     }
-    show_prompt_indicator();
+    print_prompt_indicator();
 }
 
-/* Pull whatever is on the socket, split on newlines */
-static int read_from_server(void) {
-    static char buf[BUF_SIZE];
-    static int  len = 0;
+// listen to socket and call other function to process server message
+
+static void *server_thread_func(void *arg)
+{
+    char buf[BUF_SIZE];
+    int blen = 0;
     char tmp[BUF_SIZE];
-    ssize_t n = recv(sockfd, tmp, sizeof(tmp), 0);
-    if (n <= 0) {
-        if (n == 0) {
-            printf("\n%sServer closed connection.%s\n", C_RED, C_RESET);
-        } else {
-            perror("\nrecv");
+
+    while (1)
+    {
+        int n = recv(sock_fd, tmp, sizeof(tmp), 0);
+        if (n <= 0)
+        {
+            if (n == 0)
+                printf("\n%sServer closed connection.%s\n", C_RED, C_RESET);
+            else
+                perror("\nrecv");
+            exit(0);
         }
-        return 0;
-    }
-    for (ssize_t i = 0; i < n; i++) {
-        char c = tmp[i];
-        if (c == '\r') continue;
-        if (c == '\n') {
-            buf[len] = '\0';
-            handle_server_line(buf);
-            len = 0;
-        } else {
-            if (len < BUF_SIZE - 1) buf[len++] = c;
-            else len = 0;
+
+        pthread_mutex_lock(&game_lock);
+        for (int i = 0; i < n; i++)
+        {
+            char c = tmp[i];
+            if (c == '\r')
+                continue;
+            if (c == '\n')
+            {
+                buf[blen] = 0;
+                process_server_msg(buf);
+                blen = 0;
+            }
+            else if (blen < BUF_SIZE - 1)
+            {
+                buf[blen++] = c;
+            }
+            else
+            {
+                blen = 0;
+            }
         }
+        pthread_mutex_unlock(&game_lock);
     }
-    return 1;
+    return NULL;
 }
 
-/* ---------- Stdin handling ---------- */
+// think about what to do with user input then send to server by calling
+// send_fmt function
 
-static void handle_user_line(char *line) {
-    trim(line);
-    if (line[0] == '\0') { show_prompt_indicator(); return; }
+static void process_input(char *line)
+{
+    trim_str(line);
+    if (!line[0])
+    {
+        print_prompt_indicator();
+        return;
+    }
 
-    if (strcmp(line, "/quit") == 0 || strcmp(line, "/q") == 0) {
-        send_linef("QUIT");
+    if (!strcmp(line, "/quit") || !strcmp(line, "/q"))
+    {
+        send_fmt("QUIT");
         printf("Goodbye!\n");
         exit(0);
     }
 
-    if (!named) {
-        if (strlen(line) >= MAX_NAME) {
+    if (!has_name)
+    {
+        if (strlen(line) >= MAX_NAME)
+        {
             printf("%sName too long (max %d).%s\n", C_RED, MAX_NAME - 1, C_RESET);
-            show_prompt_indicator();
+        }
+        else
+        {
+            strcpy(my_name, line);
+            send_fmt("NAME|%s", my_name);
             return;
         }
-        strncpy(myName, line, MAX_NAME - 1);
-        myName[MAX_NAME - 1] = '\0';
-        send_linef("NAME|%s", myName);
+        print_prompt_indicator();
         return;
     }
 
-    if (currentVotePromptId >= 0) {
+    if (current_vote >= 0)
+    {
         char c = line[0];
-        if (c == 'a' || c == 'A') {
-            send_linef("VOTE|%d|A", currentVotePromptId);
-            currentVotePromptId = -1;
-        } else if (c == 'b' || c == 'B') {
-            send_linef("VOTE|%d|B", currentVotePromptId);
-            currentVotePromptId = -1;
-        } else {
+        if (c == 'a' || c == 'A')
+        {
+            send_fmt("VOTE|%d|A", current_vote);
+            current_vote = -1;
+            printf("%sVote sent.%s\n", C_GREEN, C_RESET);
+        }
+        else if (c == 'b' || c == 'B')
+        {
+            send_fmt("VOTE|%d|B", current_vote);
+            current_vote = -1;
+            printf("%sVote sent.%s\n", C_GREEN, C_RESET);
+        }
+        else
+        {
             printf("%sPlease type A or B.%s\n", C_RED, C_RESET);
-            show_prompt_indicator();
-            return;
         }
-        printf("%sVote sent.%s\n", C_GREEN, C_RESET);
-        show_prompt_indicator();
+        print_prompt_indicator();
         return;
     }
 
-    if (currentPromptId >= 0) {
-        send_linef("ANSWER|%d|%s", currentPromptId, line);
-        answerCount++;
-        currentPromptId = -1;
-        /* If another prompt was queued, surface it now. */
+    if (current_prompt >= 0)
+    {
+        send_fmt("ANSWER|%d|%s", current_prompt, line);
+        ans_count++;
+        current_prompt = -1;
+
         int qid;
-        char qtext[BUF_SIZE];
-        if (pq_pop(&qid, qtext, sizeof(qtext))) {
-            currentPromptId = qid;
+        char qtxt[BUF_SIZE];
+        if (pop_prompt(&qid, qtxt, sizeof(qtxt)))
+        {
+            current_prompt = qid;
             printf("\n%s━━━ NEXT PROMPT ━━━%s\n", C_MAG, C_RESET);
-            printf("%s%s%s\n", C_BOLD, qtext, C_RESET);
-            printf("%s(type your funniest answer and press enter)%s\n",
-                   C_DIM, C_RESET);
+            printf("%s%s%s\n", C_BOLD, qtxt, C_RESET);
+            printf("%s(type your funniest answer and press enter)%s\n", C_DIM,
+                   C_RESET);
         }
-        show_prompt_indicator();
+        print_prompt_indicator();
         return;
     }
 
-    /* Otherwise it's idle chatter -- discard quietly */
     printf("%s(nothing to do right now)%s\n", C_DIM, C_RESET);
-    show_prompt_indicator();
+    print_prompt_indicator();
 }
 
-static int read_from_stdin(void) {
-    static char buf[BUF_SIZE];
-    static int  len = 0;
+// listen to user input then send to process_input function
+
+static void *stdin_thread_func(void *arg)
+{
+    char buf[BUF_SIZE];
+    int blen = 0;
     char tmp[BUF_SIZE];
-    ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
-    if (n <= 0) return 0;
-    for (ssize_t i = 0; i < n; i++) {
-        char c = tmp[i];
-        if (c == '\r') continue;
-        if (c == '\n') {
-            buf[len] = '\0';
-            handle_user_line(buf);
-            len = 0;
-        } else {
-            if (len < BUF_SIZE - 1) buf[len++] = c;
-            else len = 0;
+
+    while (1)
+    {
+        int n = read(0, tmp, sizeof(tmp));
+        if (n <= 0)
+            exit(0);
+
+        pthread_mutex_lock(&game_lock);
+        for (int i = 0; i < n; i++)
+        {
+            char c = tmp[i];
+            if (c == '\r')
+                continue;
+            if (c == '\n')
+            {
+                buf[blen] = 0;
+                process_input(buf);
+                blen = 0;
+            }
+            else if (blen < BUF_SIZE - 1)
+            {
+                buf[blen++] = c;
+            }
+            else
+            {
+                blen = 0;
+            }
         }
+        pthread_mutex_unlock(&game_lock);
     }
-    return 1;
+    return NULL;
 }
 
-/* ---------- Main ---------- */
+// main funciton to connect to server and handle both server and user action
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv)
+{
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 2) {
-        fprintf(stderr,
-            "Usage: %s <server-ip> [port]\n"
-            "Example: %s 192.168.1.42 5555\n",
-            argv[0], argv[0]);
+    if (argc < 2)
+    {
+        fprintf(stderr, "Usage: %s <server-ip> [port]\n", argv[0]);
         return 1;
     }
+
     const char *host = argv[1];
     int port = (argc >= 3) ? atoi(argv[2]) : DEFAULT_PORT;
 
-    if (isatty(STDOUT_FILENO)) useColor = 1;
+    if (isatty(1))
+        use_color = 1;
 
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd < 0) { perror("socket"); return 1; }
+    sock_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock_fd < 0)
+    {
+        perror("socket");
+        return 1;
+    }
 
-    struct sockaddr_in srv;
-    memset(&srv, 0, sizeof(srv));
+    struct sockaddr_in srv = {0};
     srv.sin_family = AF_INET;
     srv.sin_port = htons(port);
-    if (inet_pton(AF_INET, host, &srv.sin_addr) != 1) {
+    if (inet_pton(AF_INET, host, &srv.sin_addr) != 1)
+    {
         fprintf(stderr, "Invalid IP: %s\n", host);
         return 1;
     }
+
     printf("%sConnecting to %s:%d ...%s\n", C_DIM, host, port, C_RESET);
-    if (connect(sockfd, (struct sockaddr*)&srv, sizeof(srv)) < 0) {
+    if (connect(sock_fd, (struct sockaddr *)&srv, sizeof(srv)) < 0)
+    {
         perror("connect");
         return 1;
     }
-    printf("%s✓ Connected!%s  (type /quit to leave)\n", C_GREEN, C_RESET);
-    show_prompt_indicator();
 
-    while (1) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sockfd, &rfds);
-        FD_SET(STDIN_FILENO, &rfds);
-        int maxfd = sockfd > STDIN_FILENO ? sockfd : STDIN_FILENO;
-        int r = select(maxfd + 1, &rfds, NULL, NULL, NULL);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            perror("select"); break;
-        }
-        if (FD_ISSET(sockfd, &rfds)) {
-            if (!read_from_server()) break;
-        }
-        if (FD_ISSET(STDIN_FILENO, &rfds)) {
-            if (!read_from_stdin()) break;
-        }
-    }
-    close(sockfd);
+    printf("%sConnected!%s  (type /quit to leave)\n", C_GREEN, C_RESET);
+    print_prompt_indicator();
+
+    pthread_t srv_tid, stdin_tid;
+    pthread_create(&srv_tid, NULL, server_thread_func, NULL);
+    pthread_create(&stdin_tid, NULL, stdin_thread_func, NULL);
+
+    pthread_join(srv_tid, NULL);
+    pthread_join(stdin_tid, NULL);
+
+    close(sock_fd);
     return 0;
 }
